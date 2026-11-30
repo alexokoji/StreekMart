@@ -35,7 +35,18 @@ export type SendResult = {
   ok: boolean;
   id?: string;
   error?: string;
+  // NOT_CONFIGURED | FROM_NOT_VERIFIED | TESTING_ONLY | INVALID_KEY | OTHER
+  code?: string;
 };
+
+// Turn Resend's error text into something actionable for the operator.
+function classify(message: string): string {
+  const m = message.toLowerCase();
+  if (m.includes("only send testing emails") || m.includes("your own email")) return "TESTING_ONLY";
+  if (m.includes("domain is not verified") || m.includes("not verified")) return "FROM_NOT_VERIFIED";
+  if (m.includes("api key") || m.includes("unauthorized")) return "INVALID_KEY";
+  return "OTHER";
+}
 
 // Single send. Returns ok=false with a reason on failure so callers can log
 // + continue rather than crash the request that triggered the send.
@@ -54,10 +65,18 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
       "[email:stub] RESEND_API_KEY not set — email NOT sent.",
       { to: toList, subject: args.subject },
     );
+    // In production a missing key is a misconfiguration, not a dev convenience:
+    // report failure so the UI doesn't tell people an email is on its way.
+    if (process.env.NODE_ENV === "production") {
+      return { ok: false, error: "Email isn't configured (RESEND_API_KEY is not set).", code: "NOT_CONFIGURED" };
+    }
     return { ok: true, id: "stub-" + Date.now() };
   }
 
   const from = fromAddress();
+  if (!process.env.EMAIL_FROM) {
+    console.warn("[email:send] EMAIL_FROM is not set; using Resend's test sender, which only delivers to your own Resend account email. Verify streekmart.com on Resend and set EMAIL_FROM.");
+  }
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { Resend } = require("resend") as typeof import("resend");
@@ -77,7 +96,7 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
         from,
         error: res.error,
       });
-      return { ok: false, error: res.error.message };
+      return { ok: false, error: res.error.message, code: classify(res.error.message) };
     }
     console.log("[email:send] ok", { to: toList, subject: args.subject, id: res.data?.id });
     return { ok: true, id: res.data?.id };

@@ -16,8 +16,10 @@ import { ensureReferralCode, recordReferralOnSignup } from "@/lib/referrals";
 
 // Build the absolute URL we drop into the verification email so the click
 // path stays correct in dev (localhost), preview (vercel.app), and prod.
-function siteOrigin(): string {
-  return (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/$/, "");
+function siteOrigin(req: Request): string {
+  const configured = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
+  if (configured && !/localhost|127\.0\.0\.1/.test(configured)) return configured;
+  return new URL(req.url).origin;
 }
 
 // Every account starts with implicit Buyer permission.
@@ -169,7 +171,7 @@ export async function POST(req: Request) {
 
   const verifyTpl = emailVerificationEmail({
     name: user.name,
-    verificationLink: `${siteOrigin()}/verify-email?token=${verification.token}`,
+    verificationLink: `${siteOrigin(req)}/verify-email?token=${verification.token}`,
   });
   void sendEmail({ to: user.email, ...verifyTpl })
     .then((r) => {
