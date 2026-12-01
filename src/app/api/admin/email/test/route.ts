@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { requireApiAdmin } from "@/lib/auth";
 import { ADMIN_PERMISSIONS } from "@/lib/staffPermissions";
-import { sendEmail, isEmailEnabled } from "@/lib/email";
+import { sendEmail, isEmailEnabled, fromAddress } from "@/lib/email";
 
 // POST /api/admin/email/test { to }
 //
@@ -47,7 +47,11 @@ export async function POST(req: Request) {
     result,
     env: {
       RESEND_API_KEY_set: !!process.env.RESEND_API_KEY,
-      EMAIL_FROM: process.env.EMAIL_FROM ?? "(unset — using Resend sandbox)",
+      // Shape only, never the key itself. Resend keys start with "re_".
+      RESEND_API_KEY_looksValid: /^re_[A-Za-z0-9_]{10,}$/.test((process.env.RESEND_API_KEY ?? "").trim()),
+      RESEND_API_KEY_hasQuotesOrSpaces: /^["'\s]|["'\s]$/.test(process.env.RESEND_API_KEY ?? ""),
+      EMAIL_FROM_raw: process.env.EMAIL_FROM ?? "(unset — using Resend sandbox)",
+      from_used: fromAddress(),
       NEXT_PUBLIC_APP_URL: process.env.NEXT_PUBLIC_APP_URL ?? "(unset)",
     },
   });

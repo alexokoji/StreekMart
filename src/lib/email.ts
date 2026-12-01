@@ -11,15 +11,32 @@ import { prisma } from "./db";
 const SITE = "StreekMart";
 const SITE_TAGLINE = "Fashion-first marketplace for materials, ready-to-wear, and designers.";
 
-export function isEmailEnabled(): boolean {
-  return !!process.env.RESEND_API_KEY;
+// Hosting dashboards make it easy to paste a value with surrounding quotes,
+// spaces or a trailing newline. Any of those makes Resend reject every send.
+function cleanEnv(v: string | undefined): string {
+  return (v ?? "").trim().replace(/^["']+|["']+$/g, "").trim();
 }
 
-function fromAddress(): string {
-  // Override with EMAIL_FROM in production once you've set up a verified
-  // sending domain on Resend. The default works for testing only — Resend
-  // restricts the onresend.com address to your own account email.
-  return process.env.EMAIL_FROM ?? "StreekMart <onboarding@resend.dev>";
+function apiKey(): string {
+  return cleanEnv(process.env.RESEND_API_KEY);
+}
+
+export function isEmailEnabled(): boolean {
+  return apiKey().length > 0;
+}
+
+// Resend wants `Name <user@verified-domain>` or a bare `user@verified-domain`.
+// Be forgiving about what was pasted into EMAIL_FROM:
+//   streekmart.com                → StreekMart <noreply@streekmart.com>
+//   hello@streekmart.com          → StreekMart <hello@streekmart.com>
+//   StreekMart <hello@streekmart.com> → unchanged
+export function fromAddress(): string {
+  const raw = cleanEnv(process.env.EMAIL_FROM);
+  if (!raw) return "StreekMart <onboarding@resend.dev>";
+  if (/<[^<>@\s]+@[^<>\s]+>$/.test(raw)) return raw;
+  if (/^[^\s<>@]+@[^\s<>@]+$/.test(raw)) return `${SITE} <${raw}>`;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(raw)) return `${SITE} <noreply@${raw.toLowerCase()}>`;
+  return raw;
 }
 
 export type SendArgs = {
@@ -35,13 +52,15 @@ export type SendResult = {
   ok: boolean;
   id?: string;
   error?: string;
-  // NOT_CONFIGURED | FROM_NOT_VERIFIED | TESTING_ONLY | INVALID_KEY | OTHER
+  // NOT_CONFIGURED | FROM_NOT_VERIFIED | TESTING_ONLY | INVALID_KEY | BAD_FROM | NETWORK | OTHER
   code?: string;
 };
 
 // Turn Resend's error text into something actionable for the operator.
-function classify(message: string): string {
+function classify(message: string, status?: number): string {
   const m = message.toLowerCase();
+  if (status === 401 || (status === 403 && m.includes("key"))) return "INVALID_KEY";
+  if (m.includes("invalid") && m.includes("from")) return "BAD_FROM";
   if (m.includes("only send testing emails") || m.includes("your own email")) return "TESTING_ONLY";
   if (m.includes("domain is not verified") || m.includes("not verified")) return "FROM_NOT_VERIFIED";
   if (m.includes("api key") || m.includes("unauthorized")) return "INVALID_KEY";
@@ -74,32 +93,44 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
   }
 
   const from = fromAddress();
-  if (!process.env.EMAIL_FROM) {
+  if (!cleanEnv(process.env.EMAIL_FROM)) {
     console.warn("[email:send] EMAIL_FROM is not set; using Resend's test sender, which only delivers to your own Resend account email. Verify streekmart.com on Resend and set EMAIL_FROM.");
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Resend } = require("resend") as typeof import("resend");
-    const client = new Resend(process.env.RESEND_API_KEY);
-    const res = await client.emails.send({
-      from,
-      to: toList,
-      subject: args.subject,
-      html: args.html,
-      text: args.text,
-      replyTo: args.replyTo,
+    // Talk to Resend's HTTP API directly. No SDK means nothing to go missing
+    // from a standalone/Docker build, and Resend's own error text comes back
+    // verbatim.
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey()}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from,
+        to: toList,
+        subject: args.subject,
+        html: args.html,
+        ...(args.text ? { text: args.text } : {}),
+        ...(args.replyTo ? { reply_to: args.replyTo } : {}),
+      }),
     });
-    if (res.error) {
+    const body = (await res.json().catch(() => null)) as
+      | { id?: string; message?: string; name?: string }
+      | null;
+    if (!res.ok) {
+      const message = body?.message ?? `Resend returned HTTP ${res.status}`;
       console.error("[email:send] Resend rejected", {
         to: toList,
         subject: args.subject,
         from,
-        error: res.error,
+        status: res.status,
+        error: body,
       });
-      return { ok: false, error: res.error.message, code: classify(res.error.message) };
+      return { ok: false, error: message, code: classify(`${body?.name ?? ""} ${message}`, res.status) };
     }
-    console.log("[email:send] ok", { to: toList, subject: args.subject, id: res.data?.id });
-    return { ok: true, id: res.data?.id };
+    console.log("[email:send] ok", { to: toList, subject: args.subject, id: body?.id });
+    return { ok: true, id: body?.id };
   } catch (err) {
     console.error("[email:send] threw", {
       to: toList,
@@ -107,7 +138,7 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
       from,
       error: err instanceof Error ? err.message : String(err),
     });
-    return { ok: false, error: err instanceof Error ? err.message : "Unknown email error" };
+    return { ok: false, error: err instanceof Error ? err.message : "Unknown email error", code: "NETWORK" };
   }
 }
 
